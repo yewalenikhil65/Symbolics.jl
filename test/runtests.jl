@@ -77,6 +77,11 @@ if GROUP == "All" || GROUP == "Core"
         @safetestset "Differentiation Test" begin
             include("diff.jl")
         end
+        @testset "Differentiation of a shared product from several threads" begin
+            script = joinpath(@__DIR__, "diff_threads.jl")
+            cmd = `$(Base.julia_cmd()) --project=$(Base.active_project()) --threads=2 $script`
+            @test success(pipeline(cmd; stdout, stderr))
+        end
         @safetestset "D* differentiation Test" begin
             include("derivativegraph.jl")
         end
