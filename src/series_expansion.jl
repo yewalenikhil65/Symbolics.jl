@@ -6,9 +6,10 @@ const SeriesDict = Dict{Rational{Int}, SeriesCoeff}
 
 A truncated power/Laurent/Puiseux series `Σ coeffs[e] * (var - x0)^e + O((var - x0)^order)`.
 
-`coeffs` maps an exponent `e` (`Rational{Int}`) to its coefficient (an `Int`, a
-`Rational{Int}`, a `Float64`, or a symbolic value); only exponents below `order` are kept and zero
-coefficients are dropped. `var` is the expansion variable (`nothing` for a series built
+`coeffs` maps an exponent `e` (`Rational{Int}`) to its coefficient (an `Int` or `Rational{Int}`, a
+`BigInt` or `Rational{BigInt}` when it does not fit, a `Float64`, or a symbolic value, whose exact
+numbers from `2^24` up are `BigInt`s); only exponents below `order` are kept and zero coefficients
+are dropped. `var` is the expansion variable (`nothing` for a series built
 without one, printed as `x`) and `x0` the expansion point (default `0`). Arithmetic (`+`,
 `*`) is only defined between series with the same variable and expansion point.
 
@@ -67,7 +68,7 @@ function _float_like(a, b)
     a isa SymbolicT && return _has_float(b) ? _map_numbers(n -> _float_like(n, b), a) : a
     a isa _Exact || return a
     n = _narrow_coeff(a)
-    n isa Union{Int, Rational{Int}} && return n
+    n isa Union{Int, Rational{Int}} && return _widen_number(n)
     return _has_float(b) ? Float64(n) : n
 end
 
@@ -80,9 +81,11 @@ _ts_mul(a::_Exact, b::_Exact) = (big(a) * big(b))
 _ts_mul(a::AbstractFloat, b::_Real) = Float64(a) * Float64(b)
 _ts_mul(a::_Exact, b::AbstractFloat) = Float64(a) * Float64(b)
 _ts_mul(a::SymbolicT, b::Union{AbstractFloat, _Exact}) = _ts_mul(b, a)
-# exact product, rounded per term, so `1e300 * (a/10^330)` neither underflows nor gives a `BigFloat`
+# exact product, rounded per term, so `1e300 * (a/10^330)` neither underflows nor gives a `BigFloat`;
+# a sum with numbers in the `Float64` range stays factored, so `0.5(a + b)` cancels with itself
 function _ts_mul(a::AbstractFloat, b::SymbolicT)
     isfinite(a) || return _float_like(a, b) * b
+    SymbolicUtils.isadd(b) && !_has_number(_out_of_range, b) && return a * _float_like(b, a)
     exact = _map_numbers(_exact_number, b)
     return _each_term(t -> _round_numbers(unwrap(Rational{BigInt}(a) * wrap(t))), exact)
 end
@@ -297,16 +300,23 @@ end
 _exact_number(v) = v isa AbstractFloat && isfinite(v) ? Rational{BigInt}(v) : v
 
 # SymbolicUtils combines `Int` coefficients in `Int`, which wraps around, so exact numbers from
-# `2^24` up are kept in `BigInt` while the series is built, and narrowed in the result
+# `2^24` up are kept in `BigInt`, also in the result, whose `+` and `*` combine them again. The
+# `BigFloat` of such a number times a float is rounded to `Float64`.
 const _WIDEN_FROM = 2^24
 _large_int(n) = !(n isa BigInt) && abs(n) >= _WIDEN_FROM
 function _large_exact(n)
+    n isa BigFloat && return true
     n isa Integer && return _large_int(n)
-    return n isa Rational && (_large_int(numerator(n)) || _large_int(denominator(n)))
+    n isa Rational || return false
+    return isone(denominator(n)) || _large_int(numerator(n)) || _large_int(denominator(n))
 end
-_widen_number(n) = !_large_exact(n) ? n : n isa Integer ? big(n) : Rational{BigInt}(n)
+function _widen_number(n)
+    _large_exact(n) || return n
+    n isa BigFloat && return isfinite(n) ? _float_in_range(Rational{BigInt}(n)) : Float64(n)
+    n isa Rational && isone(denominator(n)) && return _widen_number(numerator(n))
+    return n isa Integer ? big(n) : Rational{BigInt}(n)
+end
 _widen_numbers(u) = _has_number(_large_exact, u) ? _map_numbers(_widen_number, u) : u
-_is_big(n) = n isa Union{BigInt, Rational{BigInt}}
 function _has_number(p, u)
     u isa Number && return p(u)
     u isa SymbolicT || return false
@@ -320,6 +330,7 @@ function _float_in_range(n)
     f = Float64(n)
     return iszero(n) || isfinite(f) && !iszero(f) && !issubnormal(f) ? f : n
 end
+_out_of_range(n) = _float_in_range(n) isa _Exact
 _round_numbers(v) = v isa Number ? _float_coeff(v) : _map_numbers(_float_in_range, v)
 
 # `scale * Σ_k c(k) * delta^k`, in exact arithmetic, so `delta^k` cannot overflow before it is
@@ -2006,9 +2017,6 @@ function expand_series(expr, x, order; x0 = 0)
     for (k, c) in s.coeffs
         _has_float(c) && !_is_finite_coeff(c) &&
             throw(ArgumentError(lazy"the coefficient of $(_shifted_var(xu, c0))^$(_fmt_exp(k)) in the series of $expr is not finite in Float64: $c"))
-    end
-    for (k, c) in s.coeffs
-        c isa SymbolicT && _has_number(_is_big, c) && (s.coeffs[k] = _map_numbers(_narrow_coeff, c))
     end
     return TruncatedSeries(s.coeffs, s.order, xu, unwrap_const(c0))
 end

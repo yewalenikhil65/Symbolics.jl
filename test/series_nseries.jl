@@ -1208,6 +1208,12 @@ end
     s = expand_series(held, x, 2)
     @test Symbolics.value(substitute(Num(s.coeffs[1 // 1]), a => 1)) === 0.1 * 0.1
     @test minimum(keys(expand_series(1 / (held - (0.1 * 0.1) * a * x + x^2), x, 0).coeffs)) == -2
+    # a float times a sum stays factored, so it cancels with the same product
+    q = 0.5 * (a + b + x) - 0.5 * (a + b)
+    @test !haskey(expand_series(q, x, 3).coeffs, 0 // 1)
+    @test expand_series(1 / q, x, 0).coeffs == Dict(-1 // 1 => 2.0)
+    h = Num(Symbolics.term(*, 0.5x, a + b)) - Num(Symbolics.term(*, 0.5 * (a + b), x)) + x^2
+    @test expand_series(1 / h, x, 0).coeffs == Dict(-2 // 1 => 1)
     # a float times an exact factor out of the `Float64` range, with a product in range
     for (c, d) in ((1 // big(10)^330, 1.0e300), (big(10)^330, 1.0e-300))
         s = expand_series(Symbolics.term(*, c * a, d * x), x, 2)

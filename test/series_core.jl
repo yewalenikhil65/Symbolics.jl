@@ -105,6 +105,21 @@ end
         delete!(p.coeffs, 1 // 1)
         @test expand_series(sin(y), y, 4).coeffs == q.coeffs
     end
+    @testset "large exact factors stay exact in series arithmetic" begin
+        @variables y
+        at1(c) = Symbolics.value(substitute(Num(c), a => 1))
+        s = expand_series(Num(Symbolics.term(/, big(2)^70 * a * y, big(2)^30)), y, 3)
+        t = expand_series(Num(Symbolics.term(/, big(2)^70 * a * y, big(2)^8)), y, 3)
+        cs, ct = copy(s.coeffs), copy(t.coeffs)
+        @test at1((s * s).coeffs[2 // 1]) == big(2)^80
+        @test at1((t + t).coeffs[1 // 1]) == big(2)^63
+        @test isequal(s.coeffs, cs) && isequal(t.coeffs, ct)
+        # next to a float, and added to a float multiple of the same term
+        u = expand_series(Num(Symbolics.term(*, big(2)^62 * a + 0.5b, y)), y, 2)
+        @test Symbolics.value(substitute(Num((u + u).coeffs[1 // 1]), Dict(a => 1, b => 0))) == big(2)^63
+        v = expand_series(Symbolics.term(*, big(2)^62 * a, y) + Symbolics.term(*, 0.5a, y), y, 2)
+        @test at1(v.coeffs[1 // 1]) === 2.0^62 + 0.5
+    end
     @testset "the series cache is removed after an error" begin
         @variables y
         t = Task() do
