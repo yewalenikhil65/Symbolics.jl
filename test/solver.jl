@@ -3,6 +3,8 @@ import Symbolics: ssqrt, slog, scbrt, symbolic_solve, ia_solve, postprocess_root
 using SymbolicUtils
 using SymbolicUtils: Const
 using Test
+using Random: rand
+using StableRNGs: StableRNG
 
 # @testset "ia_solve without Nemo" begin
 #     @test Base.get_extension(Symbolics, :SymbolicsNemoExt) === nothing
@@ -12,7 +14,7 @@ using Test
 #     @test operation(roots[1]) === Symbolics.RootsOf
 # end
 
-using Groebner, Nemo
+using Groebner, Nemo, ForwardDiff
 E = Base.MathConstants.e
 
 function sort_roots(roots)
@@ -178,6 +180,146 @@ end
     arr_known_roots = sort_roots([0, -sqrt(10) * im, sqrt(10) * im])
     @test all(arr_get_roots .≈ arr_known_roots)
     @test all(arr_solve_roots .≈ arr_known_roots)
+end
+
+@testset "Deg 3 univar, complex parameter values" begin
+    @variables x a
+    evalroots(roots, A) = [
+        eval(Symbolics.toexpr(substitute(r, Dict(a => A))))
+            for r in roots
+    ]
+
+    # x^3 + 3x + 1: Q = 1, R = -1/2, so S = ∛((√5 - 1) / 2) and T = -Q / S.
+    S = cbrt((sqrt(5) - 1) / 2)
+    T = -1 / S
+    known = [
+        S + T, -(S + T) / 2 - im * sqrt(3) / 2 * (S - T),
+        -(S + T) / 2 + im * sqrt(3) / 2 * (S - T),
+    ]
+    roots = Symbolics.get_roots_deg3(value(x^3 + a * x + 1), value(x))
+    for A in (3, 3.0 + 0.0im)
+        @test all(isapprox.(sort(evalroots(roots, A); by = imag), sort(known; by = imag); atol = 1.0e-12))
+    end
+
+    # Vieta: the roots of x^3 + A*x + 1 sum to 0, their pairwise products sum
+    # to A and their product is -1; those of A*x^3 + x + 1 give 0, 1/A and -1/A.
+    for (ex, e1, e2, e3) in (
+            (x^3 + a * x + 1, A -> 0, A -> A, A -> -1),
+            (a * x^3 + x + 1, A -> 0, A -> 1 / A, A -> -1 / A),
+        )
+        roots = symbolic_solve(ex, x)
+        for A in (3.0 + 0.0im, 1 + 2im, 2im, -1 - 0.5im)
+            r1, r2, r3 = evalroots(roots, A)
+            @test isapprox(r1 + r2 + r3, e1(A); atol = 1.0e-12)
+            @test isapprox(r1 * r2 + r1 * r3 + r2 * r3, e2(A); atol = 1.0e-12)
+            @test isapprox(r1 * r2 * r3, e3(A); atol = 1.0e-12)
+        end
+    end
+
+    # d(root)/da against a central finite difference of the evaluated roots.
+    roots = symbolic_solve(x^3 + a * x + 1, x)
+    droots = [expand_derivatives(Differential(a)(r)) for r in roots]
+    h = 1.0e-6
+    for A in (3.0, 1.0 + 2.0im)
+        fd = (evalroots(roots, A + h) .- evalroots(roots, A - h)) ./ (2h)
+        @test all(isapprox.(evalroots(droots, A), fd; rtol = 1.0e-6))
+    end
+end
+
+@testset "Deg 3 univar, three real roots after substitution" begin
+    @variables x a
+    roots = symbolic_solve(x^3 + a * x + 1, x)
+    evaluated = [eval(Symbolics.toexpr(substitute(r, Dict(a => -4)))) for r in roots]
+    @test count(isreal, evaluated) == 3
+    @test all(r -> abs(r^3 - 4 * r + 1) < 1.0e-12, evaluated)
+end
+
+@testset "Deg 3 univar, equal-modulus complex radicands" begin
+    @variables x a b
+    A, B = 3.0 + 0.0im, -1.0im
+    h = 1.0e-7
+    roots = symbolic_solve(x^3 + a * x + b, x)
+    @test length(roots) == 3
+    evalroot(r, C) = eval(Symbolics.toexpr(substitute(r, Dict(a => A, b => C))))
+    for r in roots
+        left, center, right = evalroot.(Ref(r), (B - h, B, B + h))
+        @test abs(left^3 + A * left + B - h) < 1.0e-12
+        @test abs(right^3 + A * right + B + h) < 1.0e-12
+        slope = -1 / (3 * center^2 + A)
+        @test isapprox((right - left) / (2h), slope; rtol = 1.0e-6)
+        @test isapprox(evalroot(expand_derivatives(Differential(b)(r)), B), slope; rtol = 1.0e-12)
+    end
+end
+
+@testset "Deg 3 univar, zero real discriminant" begin
+    @variables x a
+    roots = symbolic_solve(x^3 + a * x + 2, x)
+    evalroot(r, A) = eval(Symbolics.toexpr(substitute(r, Dict(a => A))))
+    root = only(filter(r -> isreal(evalroot(r, 3.0)), roots))
+    @test evalroot(root, -3.0) == -2
+end
+
+@testset "Deg 3 univar, derivative where both Cardano radicals are singular" begin
+    @variables x a b
+    roots = symbolic_solve(x^3 + a * x + b, x)
+    at(A, B) = Dict(a => A, b => B)
+    evalat(ex, A, B) = eval(Symbolics.toexpr(substitute(ex, at(A, B))))
+    root = only(filter(r -> isreal(evalat(r, 3.0, 2.0)), roots))
+    droot = [expand_derivatives(Differential(v)(root)) for v in (a, b)]
+
+    partials = evalat.(droot, -3.0, 2.0)
+    @test partials ≈ [2 / 9, -1 / 9] rtol = 1.0e-14
+
+    value_f = build_function(root, a, b; expression = Val{false})
+    partials_f = [build_function(d, a, b; expression = Val{false}) for d in droot]
+    generated = [f(-3.0, 2.0) for f in partials_f]
+    @test generated ≈ [2 / 9, -1 / 9] rtol = 1.0e-14
+
+    # Along this curve Q^3 + R^2 >= 0 near t = 0, with equality at t = 0.
+    curve(t) = (-3 * (1 + t)^2, 2 * (1 + t)^3 + t^2)
+    h = 1.0e-6
+    fd = real(value_f(curve(h)...) - value_f(curve(-h)...)) / (2h)
+    @test fd ≈ -2 rtol = 1.0e-8
+    @test real(generated[1] * -6 + generated[2] * 6) ≈ fd rtol = 1.0e-8
+
+    # ForwardDiff through build_function at zero discriminant for the simple root.
+    g(A) = real(value_f(A, -2.0))
+    @test g(-3.0) == 2
+    @test ForwardDiff.derivative(g, -3.0) ≈ -2 / 9 rtol = 1.0e-14
+    @test ForwardDiff.derivative(g, 3.0) ≈ -g(3.0) / (3 * g(3.0)^2 + 3.0) rtol = 1.0e-14
+    @test ForwardDiff.derivative(B -> real(value_f(-3.0, B)), -2.0) ≈ -1 / 9 rtol = 1.0e-14
+    @test ForwardDiff.gradient(v -> real(value_f(v[1], v[2])), [-3.0, -2.0]) ≈ [-2 / 9, -1 / 9] rtol = 1.0e-14
+    @test ForwardDiff.derivative(A -> real(value_f(A + 0.0im, -2.0)), -3.0) ≈ -2 / 9 rtol = 1.0e-14
+    @test ForwardDiff.derivative(A -> ForwardDiff.derivative(B -> real(value_f(A, B)), -2.0), -3.0) ≈
+        -5 / 243 rtol = 1.0e-14
+    @test ForwardDiff.derivative(A -> real(Symbolics.cardano_root(A, Float32(1))), Float32(-1)) isa Float32
+    @test ForwardDiff.derivative(A -> real(Symbolics.cardano_root(A, BigFloat(1))), BigFloat(-1)) ≈ -BigFloat(2) / 3
+    @test isequal(
+        ForwardDiff.derivative(t -> Symbolics.cardano_root(t, b), a),
+        Symbolics.derivative(Symbolics.cardano_root(a, b), a)
+    )
+
+    # All three simple roots have finite symbolic derivatives when one radical is zero.
+    vals_02 = evalat.(roots, 0.0, 2.0)
+    da_roots = [expand_derivatives(Differential(a)(r)) for r in roots]
+    db_roots = [expand_derivatives(Differential(b)(r)) for r in roots]
+    @test evalat.(da_roots, 0.0, 2.0) ≈ [-r / (3 * r^2) for r in vals_02] rtol = 1.0e-14
+    @test evalat.(db_roots, 0.0, 2.0) ≈ [-1 / (3 * r^2) for r in vals_02] rtol = 1.0e-14
+
+    # Differentiating internal Cardano terms wrt the independent discriminant argument is zero.
+    @variables d
+    @test Symbolics._iszero(expand_derivatives(Differential(d)(Symbolics.cardano_cbrt(a, b, 1, d))))
+    @test Symbolics._iszero(expand_derivatives(Differential(d)(Symbolics.cardano_root(a, b, d))))
+end
+
+@testset "Cardano complex radicand cancellation" begin
+    Q, R = 1.0e-120 + 0.0im, -1.0 + 0.0im
+    S = Symbolics.cardano_cbrt(Q, R, 1)
+    T = Symbolics.cardano_cbrt(Q, R, 2)
+    @test S ≈ Q / cbrt(2.0)
+    @test S * T ≈ -Q
+    @test iszero(Symbolics.cardano_cbrt(zero(Q), R, 1))
+    @test Symbolics.cardano_cbrt(zero(Q), R, 2) ≈ (-2.0 + 0.0im)^(1 / 3)
 end
 
 @testset "Deg 4 univar" begin
@@ -382,10 +524,14 @@ end
 
     @variables x y z
     boot = 10
+    rng = StableRNG(42)
+    function rand_eq()
+        a, b, c, d, e, f = rand(rng, -10:10, 6)
+        return a + b * x + c * y + d * x * y + e * x^2 + f * y^2
+    end
     for i in 1:boot
         # at most 4 roots by Bézout's theorem
-        rand_eq(xs, d) = rand(-10:10) + rand(-10:10) * x + rand(-10:10) * y + rand(-10:10) * x * y + rand(-10:10) * x^2 + rand(-10:10) * y^2
-        eqs = [rand_eq([x, y], 2), rand_eq([x, y], 2)]
+        eqs = [rand_eq(), rand_eq()]
         sol = symbolic_solve(eqs, [x, y])
         backward = [Symbolics.substitute(eqs, s) for s in sol]
         @test all(x -> all(isapprox.(eval(Symbolics.toexpr(x)), 0; atol = 1.0e-6)), backward)

@@ -363,15 +363,6 @@ end
 
 toexpr(n::Num, st) = toexpr(value(n), st)
 
-function fill_array_with_zero!(x::AbstractArray)
-    if eltype(x) <: AbstractArray
-        foreach(fill_array_with_zero!, x)
-    else
-        fill!(x, false)
-    end
-    return x
-end
-
 """
     _build_function(target::JuliaTarget, rhss::AbstractArray, args...;
                        conv=toexpr,
@@ -569,10 +560,6 @@ function _build_function(
             _build_and_inject_function(expression_module, iip_expr)
     end
 end
-
-_nnz(x::AbstractArray) = length(x)
-_nnz(x::AbstractSparseArray) = nnz(x)
-_nnz(x::Union{Base.ReshapedArray, LinearAlgebra.Transpose}) = _nnz(parent(x))
 
 function make_array(s, dargs, arr, similarto)
     s !== nothing && Base.@warn("Parallel form of $(typeof(s)) not implemented")
@@ -814,22 +801,6 @@ end
 _set_array(out, outputidxs, rhs, checkbounds, skipzeros) = rhs
 
 
-function vars_to_pairs(name, vs::Union{Tuple, AbstractArray}, symsdict = Dict())
-    vs_names = tosymbol.(vs)
-    for (v, k) in zip(vs_names, vs)
-        symsdict[k] = Sym{symtype(k)}(v)
-    end
-    exs = [:($name[$i]) for (i, u) in enumerate(vs)]
-    return vs_names, exs
-end
-function vars_to_pairs(name, vs, symsdict)
-    symsdict[vs] = Sym{symtype(vs)}(tosymbol(vs))
-    return [tosymbol(vs)], [name]
-end
-
-get_varnumber(varop, vars::Vector) = findfirst(x -> isequal(x, varop), vars)
-get_varnumber(varop, var) = isequal(var, varop) ? 0 : nothing
-
 function buildvarnumbercache(args...)
     varnumsdict = Pair[]
     for (argi, arg) in enumerate(args)
@@ -847,7 +818,8 @@ end
 function numbered_expr(
         O::BasicSymbolic, varnumbercache, args...; varordering = args[1], offset = 0,
         states = LazyState(),
-        lhsname = :du, rhsnames = [Symbol("MTK$i") for i in 1:length(args)]
+        lhsname = :du, rhsnames = [Symbol("MTK$i") for i in 1:length(args)],
+        rewrite_call = identity
     )
     O = value(O)
     O isa BasicSymbolic || return O
@@ -855,6 +827,15 @@ function numbered_expr(
         (j, i) = get(varnumbercache, O, (nothing, nothing))
         if !isnothing(j)
             return i == 0 ? :($(rhsnames[j])) : :($(rhsnames[j])[$(i + offset)])
+        end
+    end
+    if iscall(O)
+        rewritten = rewrite_call(O)
+        if rewritten !== O
+            return numbered_expr(
+                rewritten, varnumbercache, args...; offset = offset, lhsname = lhsname,
+                rhsnames = rhsnames, varordering = varordering, states = states, rewrite_call = rewrite_call
+            )
         end
     end
     return if iscall(O)
@@ -866,7 +847,7 @@ function numbered_expr(
                 :call, Symbol(operation(O)), (
                     numbered_expr(
                         x, varnumbercache, args...; offset = offset, lhsname = lhsname,
-                        rhsnames = rhsnames, varordering = varordering
+                        rhsnames = rhsnames, varordering = varordering, rewrite_call = rewrite_call
                     ) for x in sorted_arguments(O)
                 )...
             )
@@ -905,6 +886,18 @@ numbered_expr(c::Num, args...; kwargs...) = error("Num found")
 # negative/complex inputs in Julia. They have no C equivalent, so map them back
 # to the standard math.h names when generating C code.
 const c_safe_function_renames = Dict(:ssqrt => :sqrt, :scbrt => :cbrt, :slog => :log)
+
+function expand_cardano_for_c(O)
+    op = operation(O)
+    op === cardano_cbrt || op === cardano_root || return O
+    args = arguments(O)
+    Q, R, D = args[1], args[2], args[op === cardano_cbrt ? 4 : 3]
+    sqrtD = term(ssqrt, D)
+    S = term(scbrt, R + sqrtD)
+    T = term(scbrt, R - sqrtD)
+    op === cardano_root && return S + T
+    return value(args[3]) == 1 ? S : T
+end
 
 # Replace certain multiplication and power expressions so they form valid C code
 # Extra factors of 1 are hopefully eliminated by the C compiler
@@ -1098,7 +1091,7 @@ function _build_function(
                 value(ex[row, col]), varnumbercache, args...;
                 lhsname = lhsname,
                 rhsnames = rhsnames,
-                offset = -1
+                offset = -1, rewrite_call = expand_cardano_for_c
             ) |> coperators |> string  # Filter through coperators to produce valid C code in more cases
             push!(equations, string(lhs, " = ", rhs, ";"))
         end
