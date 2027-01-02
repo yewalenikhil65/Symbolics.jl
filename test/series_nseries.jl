@@ -972,6 +972,8 @@ end
     # a discarded `signbit` jump, with its argument still checked
     @test expand_series(clamp(Symbolics.term(signbit, x), 1, 1), x, 3).coeffs == Dict(0 // 1 => 1)
     @test_throws ArgumentError expand_series(clamp(Symbolics.term(signbit, sqrt(-1 + x)), 1, 1), x, 3)
+    @test expand_series(clamp(Num(Symbolics.term(trunc, 1 + x)), 1, 1), x, 3).coeffs == Dict(0 // 1 => 1)
+    @test_throws ArgumentError expand_series(clamp(Num(Symbolics.term(trunc, sqrt(-1 + x))), 1, 1), x, 3)
     @test_throws ArgumentError expand_series(sin(x), x, 2; x0 = true)
     args = Symbolics.arguments(value(x + x^2))
     T = Tuple{typeof(args), Symbolics.SymbolicT, Rational{Int}}
@@ -1049,6 +1051,40 @@ end
     c = expand_series(exp2(1000.0 + x), x, 201).coeffs[200 // 1]
     ref = Float64(big(2)^1000 * log(big(2))^200 / factorial(big(200)))
     @test isapprox(Symbolics.value(substitute(Num(c), Dict(); fold = Val(true))), ref; rtol = 200eps())
+    folded(c) = Symbolics.value(substitute(Num(c), Dict(); fold = Val(true)))
+    for (f, b) in ((exp2, 2), (exp10, 10))
+        for s in (expand_series(f(a + x), x, 3), expand_series(f(x), x, 3; x0 = a))
+            for k in 0:2
+                v = Symbolics.value(substitute(Num(s.coeffs[k // 1]), a => 1 // 2; fold = Val(true)))
+                @test isapprox(v, Float64(big(b)^(1 // 2) * log(big(b))^k / factorial(big(k))); rtol = 1.0e-12)
+            end
+        end
+        @test isequal(expand_series(f(1 // 2 + x), x, 2).coeffs[0 // 1], Symbolics.value(Symbolics.term(^, b, 1 // 2)))
+        for (s, k) in ((expand_series(f(0.5 + x), x, 10), 9), (expand_series(f(x), x, 10; x0 = 0.5), 9))
+            ref = Float64(sqrt(big(b)) * log(big(b))^k / factorial(big(k)))
+            @test isapprox(folded(s.coeffs[k // 1]), ref; atol = 0, rtol = 10eps())
+        end
+    end
+    for (f, k, ref) in (
+            (exp10(1.0 + x), 190, 10 * log(big(10))^190 / factorial(big(190))),
+            (exp2(1.0 + 100x), 350, 2 * (100log(big(2)))^350 / factorial(big(350))),
+        )
+        c = expand_series(f, x, k + 1).coeffs[k // 1]
+        @test isapprox(folded(c), Float64(ref); atol = 0, rtol = 2k * eps())
+    end
+    # reference: the recurrence from `f' = log(10)*(1 + 2x + 3x^2)*f`, `f(0) = 10`
+    l10 = log(big(10))
+    r = BigFloat[10]
+    for n in 0:99
+        push!(r, l10 * (r[n + 1] + 2get(r, n, 0) + 3get(r, n - 1, 0)) / (n + 1))
+    end
+    for c0 in (1, 1.0)
+        c = expand_series(exp10(c0 + x + x^2 + x^3), x, 101).coeffs[100 // 1]
+        @test isapprox(folded(c), Float64(r[101]); atol = 0, rtol = 100eps())
+    end
+    s = expand_series(exp(a * (x + x^2)), x, 106)
+    @test Symbolics.value(substitute(Num(s.coeffs[105 // 1]), a => 1; fold = Val(true))) ==
+        expand_series(exp(x + x^2), x, 106).coeffs[105 // 1]
 end
 
 @testset "hypot with a float constant is scaled in exact arithmetic" begin
@@ -1163,6 +1199,15 @@ end
     @test !any(long, values(s.coeffs))
     c = Symbolics.value(substitute(Num(s.coeffs[24 // 1]), Dict(); fold = Val(true)))
     @test isapprox(c, 2 * log(big(2))^24 / factorial(big(24)); rtol = 1.0e-12)
+    H = big(10)^330
+    for f in (1.0e300 * ((1 // H) * a + (1 // H)) * x, Symbolics.term(*, 1.0e300 * x, Symbolics.term(+, (1 // H) * a, 1 // H)))
+        c1 = Symbolics.value(substitute(Num(expand_series(f, x, 2).coeffs[1 // 1]), a => 1))
+        @test isapprox(c1, Float64(Rational{BigInt}(1.0e300) * (2 // H)); rtol = 1.0e-12)
+    end
+    held = Num(Symbolics.term(*, 0.1x, 0.1a))
+    s = expand_series(held, x, 2)
+    @test Symbolics.value(substitute(Num(s.coeffs[1 // 1]), a => 1)) === 0.1 * 0.1
+    @test minimum(keys(expand_series(1 / (held - (0.1 * 0.1) * a * x + x^2), x, 0).coeffs)) == -2
     # a float times an exact factor out of the `Float64` range, with a product in range
     for (c, d) in ((1 // big(10)^330, 1.0e300), (big(10)^330, 1.0e-300))
         s = expand_series(Symbolics.term(*, c * a, d * x), x, 2)

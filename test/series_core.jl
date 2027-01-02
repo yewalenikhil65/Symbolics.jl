@@ -123,13 +123,13 @@ end
     end
     @testset "expansions in separate tasks share the derivative seed" begin
         @variables y
-        seed = copy(Symbolics._DERIV_SEED)
-        tasks = [Threads.@spawn(expand_series(cosh(y), y, 4; x0 = c)) for c in (1, 2)]
+        tasks = [Task(() -> expand_series(cosh(y), y, 4; x0 = c)) for c in (1, 2)]
+        foreach(schedule, tasks)
         s1, s2 = fetch.(tasks)
         for (s, c) in ((s1, 1), (s2, 2))
             @test isapprox(Symbolics.value(substitute(Num(s.coeffs[1 // 1]), Dict(); fold = Val(true))), sinh(c))
         end
-        @test Symbolics._DERIV_SEED == seed
+        @test Symbolics._DERIV_SEED == big(2)^64
         delete!(s1.coeffs, 1 // 1)
         @test haskey(expand_series(cosh(y), y, 4; x0 = 1).coeffs, 1 // 1)
     end

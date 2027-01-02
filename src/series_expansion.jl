@@ -31,7 +31,7 @@ _ts_coeff(c::Rational{Int}) = c
 _ts_coeff(c::Float64) = c
 function _ts_coeff(c)::SeriesCoeff
     u = value(c)
-    u isa SymbolicT && return u
+    u isa SymbolicT && return _widen_numbers(u)
     u isa Int && return u
     u isa Rational{Int} && return u
     u isa Float64 && return u
@@ -79,12 +79,25 @@ _ts_div(a, b) = _float_like(a, b) / _float_like(b, a)
 _ts_mul(a::_Exact, b::_Exact) = (big(a) * big(b))
 _ts_mul(a::AbstractFloat, b::_Real) = Float64(a) * Float64(b)
 _ts_mul(a::_Exact, b::AbstractFloat) = Float64(a) * Float64(b)
-_ts_mul(a::SymbolicT, b::AbstractFloat) = _ts_mul(b, a)
-# a float times a symbolic term, as `1e300 * (a/10^330)`, is multiplied exactly and the
-# numbers of the product are rounded after, so neither underflows nor promotes to `BigFloat`
+_ts_mul(a::SymbolicT, b::Union{AbstractFloat, _Exact}) = _ts_mul(b, a)
+# exact product, rounded per term, so `1e300 * (a/10^330)` neither underflows nor gives a `BigFloat`
 function _ts_mul(a::AbstractFloat, b::SymbolicT)
     isfinite(a) || return _float_like(a, b) * b
-    return unwrap(_map_numbers(_float_coeff, unwrap(Rational{BigInt}(a) * wrap(b))))
+    exact = _map_numbers(_exact_number, b)
+    return _each_term(t -> _round_numbers(unwrap(Rational{BigInt}(a) * wrap(t))), exact)
+end
+function _ts_mul(a::_Exact, b::SymbolicT)
+    _has_float(b) && return _float_like(a, b) * b
+    return _widen_numbers(unwrap(_widen_number(a) * wrap(b)))
+end
+function _each_term(f, u)
+    u isa SymbolicT && SymbolicUtils.isadd(u) || return f(u)
+    terms = SymbolicUtils.ArgsT{VartypeT}()
+    for t in arguments(u)
+        v = f(unwrap_const(t) isa Number ? unwrap_const(t) : t)
+        push!(terms, v isa SymbolicT ? v : SConst(v))
+    end
+    return SymbolicUtils.add_worker(VartypeT, terms)
 end
 _ts_mul(a, b) = _float_like(a, b) * _float_like(b, a)
 
@@ -283,6 +296,32 @@ function _map_numbers(f, u)
 end
 _exact_number(v) = v isa AbstractFloat && isfinite(v) ? Rational{BigInt}(v) : v
 
+# SymbolicUtils combines `Int` coefficients in `Int`, which wraps around, so exact numbers from
+# `2^24` up are kept in `BigInt` while the series is built, and narrowed in the result
+const _WIDEN_FROM = 2^24
+_large_int(n) = !(n isa BigInt) && abs(n) >= _WIDEN_FROM
+function _large_exact(n)
+    n isa Integer && return _large_int(n)
+    return n isa Rational && (_large_int(numerator(n)) || _large_int(denominator(n)))
+end
+_widen_number(n) = !_large_exact(n) ? n : n isa Integer ? big(n) : Rational{BigInt}(n)
+_widen_numbers(u) = _has_number(_large_exact, u) ? _map_numbers(_widen_number, u) : u
+_is_big(n) = n isa Union{BigInt, Rational{BigInt}}
+function _has_number(p, u)
+    u isa Number && return p(u)
+    u isa SymbolicT || return false
+    SymbolicUtils.isconst(u) && return _has_number(p, unwrap_const(u))
+    iscall(u) && operation(u) in (+, *, /) || return false
+    return any(a -> _has_number(p, unwrap(a)), arguments(u))
+end
+
+function _float_in_range(n)
+    n isa _Exact || return n
+    f = Float64(n)
+    return iszero(n) || isfinite(f) && !iszero(f) && !issubnormal(f) ? f : n
+end
+_round_numbers(v) = v isa Number ? _float_coeff(v) : _map_numbers(_float_in_range, v)
+
 # `scale * Σ_k c(k) * delta^k`, in exact arithmetic, so `delta^k` cannot overflow before it is
 # scaled by `c(k) = 1/k!`, as in `exp(100.0x)`, or by `scale`, as in `0.01*sqrt(1 + 10^4x^2)`.
 # Floats, also those in symbolic coefficients as `100.0a`, are converted to exact rationals, and
@@ -296,7 +335,7 @@ function _compose_exact(
     rounded = isfloat === nothing ? c : (k -> isfloat(k) ? _float_coeff(c(k)) : c(k))
     if !floats
         s = _compose(rounded, delta, order)
-        return isone(scale) ? s : _series_scale(scale, s)
+        return scale isa Number && isone(scale) ? s : _series_scale(scale, s)
     end
     isfloat = something(isfloat, k -> _has_float(c(k)))
     exact(v) = _map_numbers(_exact_number, v)
@@ -310,7 +349,7 @@ function _compose_exact(
     d = SeriesDict()
     for (e, v) in s.coeffs
         v = _ts_mul(sc, v)
-        d[e] = e in fe || (iszero(e) && float0) ? _ts_coeff(_map_numbers(_float_coeff, v)) : v
+        d[e] = e in fe || (iszero(e) && float0) ? _ts_coeff(_round_numbers(v)) : v
     end
     return TruncatedSeries(_ts_clean(d, order), order)
 end
@@ -574,7 +613,7 @@ end
 const _IFELSE_OPS = (ifelse, ifelse_eager, ifelse_branching)
 
 # Operators that are real and finite at every real argument, though not always smooth
-const _REAL_TOTAL_OPS = (+, -, *, abs, sign, signbit, max, min, clamp, floor, ceil)
+const _REAL_TOTAL_OPS = (+, -, *, abs, sign, signbit, max, min, clamp, floor, ceil, trunc)
 
 # Throws if `u` is not real near `x = 0`, as `sqrt(-1 + x)`, without asking for a series of a
 # real-total operator such as `abs`, whose kink is irrelevant when the result is discarded,
@@ -1967,6 +2006,9 @@ function expand_series(expr, x, order; x0 = 0)
     for (k, c) in s.coeffs
         _has_float(c) && !_is_finite_coeff(c) &&
             throw(ArgumentError(lazy"the coefficient of $(_shifted_var(xu, c0))^$(_fmt_exp(k)) in the series of $expr is not finite in Float64: $c"))
+    end
+    for (k, c) in s.coeffs
+        c isa SymbolicT && _has_number(_is_big, c) && (s.coeffs[k] = _map_numbers(_narrow_coeff, c))
     end
     return TruncatedSeries(s.coeffs, s.order, xu, unwrap_const(c0))
 end
